@@ -1,0 +1,156 @@
+name: Cargo CI (Windows Chromium Build & Test)
+
+on:
+  push:
+    branches-ignore:
+      - main
+    paths:
+      - "browser/**"
+      - ".github/workflows/cargo-ci.yml"
+  pull_request:
+    paths:
+      - "browser/**"
+      - ".github/workflows/cargo-ci.yml"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cargo-check-windows:
+    name: Cargo Check, Clippy, Test & Build (browser/)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify browser/ workspace & version sync
+        id: meta
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "browser/Cargo.toml")) {
+            Write-Error "Missing browser/Cargo.toml in repository"
+            exit 1
+          }
+          $ver = (Get-Content -Path "browser/VERSION" -Raw).Trim()
+          $cargo = Get-Content -Path "browser/Cargo.toml" -Raw
+          if ($cargo -notmatch [regex]::Escape("version = `"$ver`"")) {
+            Write-Error "browser/Cargo.toml version does not match browser/VERSION ($ver)"
+            exit 1
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "portable=kestrel-browser-windows-x64-v$ver-portable.zip" >> $env:GITHUB_OUTPUT
+          echo "setup=kestrel-browser-windows-x64-v$ver-setup.exe" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Setup NSIS installer compiler
+        uses: nsis-dev/setup-nsis@v1
+
+      - name: Install Ninja build tool for CEF wrapper
+        shell: pwsh
+        run: choco install ninja --no-progress
+
+      - name: Cache Cargo registry and browser/target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            browser/target/
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('browser/Cargo.toml', 'browser/crates/**/Cargo.toml', 'browser/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-ci-
+
+      - name: Cache bundled Chromium/CEF distribution
+        uses: actions/cache@v4
+        with:
+          path: cef-bin/
+          key: ${{ runner.os }}-cef-158-${{ hashFiles('browser/Cargo.toml') }}
+
+      - name: Export and configure Chromium/CEF runtime (CEF_PATH)
+        shell: pwsh
+        run: |
+          $cefDir = Join-Path (Get-Location) "cef-bin"
+          if (-not (Test-Path "$cefDir/libcef.dll") -and -not (Test-Path "$cefDir/Release/libcef.dll")) {
+            if (-not (Get-Command export-cef-dir -ErrorAction SilentlyContinue)) {
+              cargo install export-cef-dir --version "^158.0.0" --locked
+            }
+            export-cef-dir --force "$cefDir"
+          }
+          echo "CEF_PATH=$cefDir" >> $env:GITHUB_ENV
+          if (Test-Path "$cefDir/Release") {
+            echo "$cefDir/Release" >> $env:GITHUB_PATH
+          } else {
+            echo "$cefDir" >> $env:GITHUB_PATH
+          }
+
+      - name: Check Rust formatting (advisory)
+        working-directory: browser
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy lints
+        working-directory: browser
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Cargo workspace tests
+        working-directory: browser
+        run: cargo test --workspace
+
+      - name: Build Windows x64 release binary
+        working-directory: browser
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Portable ZIP and Setup EXE with bundled Chromium
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $portableName = "${{ steps.meta.outputs.portable }}"
+          $setupName = "${{ steps.meta.outputs.setup }}"
+          $staging = Join-Path (Get-Location) "dist/kestrel-browser-v$ver"
+          if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$staging/ui" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$staging/assets" | Out-Null
+          $releaseDir = "browser/target/x86_64-pc-windows-msvc/release"
+          Copy-Item "$releaseDir/kestrel-browser.exe" "$staging/" -Force
+          $dlls = Get-ChildItem -Path $releaseDir -Filter "*.dll" -ErrorAction SilentlyContinue
+          if ($dlls) {
+            $dlls | Copy-Item -Destination "$staging/" -Force
+          }
+          $cefRoot = $env:CEF_PATH
+          if (Test-Path "$cefRoot/Release") {
+            Get-ChildItem -Path "$cefRoot/Release" -Exclude "*.lib","*.exp","*.pdb" | Copy-Item -Destination "$staging/" -Recurse -Force
+          } else {
+            Get-ChildItem -Path $cefRoot -Exclude "include","libcef_dll","libcef_dll_wrapper","*.lib","*.exp","*.pdb","cmake","CMakeLists.txt" | Copy-Item -Destination "$staging/" -Recurse -Force
+          }
+          if (Test-Path "$cefRoot/Resources") {
+            Copy-Item -Path "$cefRoot/Resources/*" -Destination "$staging/" -Recurse -Force
+          }
+          if (-not (Test-Path "$staging/libcef.dll")) {
+            Write-Error "Bundled Chromium runtime (libcef.dll) missing from staging directory!"
+            exit 1
+          }
+          Copy-Item -Path "browser/ui/*" -Destination "$staging/ui" -Recurse -Force
+          Copy-Item -Path "browser/assets/kestrel.ico" "$staging/assets/" -Force
+          Copy-Item -Path "browser/assets/kestrel.png" "$staging/assets/" -Force
+          Copy-Item "browser/VERSION" "$staging/" -Force
+          Copy-Item "browser/README.md" "$staging/" -Force
+          Compress-Archive -Path "$staging/*" -DestinationPath "$portableName" -Force
+          $setupAbs = Join-Path (Get-Location) $setupName
+          makensis "/DVERSION=$ver" "/DSTAGING_DIR=$staging" "/DOUTFILE=$setupAbs" "browser/installer/kestrel-setup.nsi"
+
+      - name: Upload Windows Portable & Setup artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-browser-windows-x64-v${{ steps.meta.outputs.version }}
+          path: |
+            ${{ steps.meta.outputs.portable }}
+            ${{ steps.meta.outputs.setup }}
+          retention-days: 14

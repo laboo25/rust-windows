@@ -1,0 +1,172 @@
+name: Build and Publish Kestrel Browser Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "browser/**"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 Portable + Setup EXE (browser/) & Publish
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read project version & verify browser/ sync
+        id: meta
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "browser/Cargo.toml")) {
+            Write-Error "Missing browser/Cargo.toml in repository"
+            exit 1
+          }
+          $ver = (Get-Content -Path "browser/VERSION" -Raw).Trim()
+          $cargo = Get-Content -Path "browser/Cargo.toml" -Raw
+          if ($cargo -notmatch [regex]::Escape("version = `"$ver`"")) {
+            Write-Error "browser/Cargo.toml version does not match browser/VERSION ($ver)"
+            exit 1
+          }
+          $isPrerelease = if ($ver -match "-(alpha|beta|rc)") { "true" } else { "false" }
+          $portableName = "kestrel-browser-windows-x64-v$ver-portable.zip"
+          $setupName = "kestrel-browser-windows-x64-v$ver-setup.exe"
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          echo "portable=$portableName" >> $env:GITHUB_OUTPUT
+          echo "setup=$setupName" >> $env:GITHUB_OUTPUT
+          echo "checksum=kestrel-browser-windows-x64-v$ver-checksums.sha256" >> $env:GITHUB_OUTPUT
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Setup NSIS installer compiler
+        uses: nsis-dev/setup-nsis@v1
+
+      - name: Install Ninja build tool for CEF wrapper
+        shell: pwsh
+        run: choco install ninja --no-progress
+
+      - name: Cache Cargo registry and browser/target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            browser/target/
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('browser/Cargo.toml', 'browser/crates/**/Cargo.toml', 'browser/rust-toolchain.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-
+
+      - name: Cache bundled Chromium/CEF distribution
+        uses: actions/cache@v4
+        with:
+          path: cef-bin/
+          key: ${{ runner.os }}-cef-158-${{ hashFiles('browser/Cargo.toml') }}
+
+      - name: Export and configure Chromium/CEF runtime (CEF_PATH)
+        shell: pwsh
+        run: |
+          $cefDir = Join-Path (Get-Location) "cef-bin"
+          if (-not (Test-Path "$cefDir/libcef.dll") -and -not (Test-Path "$cefDir/Release/libcef.dll")) {
+            if (-not (Get-Command export-cef-dir -ErrorAction SilentlyContinue)) {
+              cargo install export-cef-dir --version "^158.0.0" --locked
+            }
+            export-cef-dir --force "$cefDir"
+          }
+          echo "CEF_PATH=$cefDir" >> $env:GITHUB_ENV
+          if (Test-Path "$cefDir/Release") {
+            echo "$cefDir/Release" >> $env:GITHUB_PATH
+          } else {
+            echo "$cefDir" >> $env:GITHUB_PATH
+          }
+
+      - name: Run Clippy lints
+        working-directory: browser
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        working-directory: browser
+        run: cargo test --workspace
+
+      - name: Build release binary
+        working-directory: browser
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Portable ZIP, Setup Installer EXE & SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $portableName = "${{ steps.meta.outputs.portable }}"
+          $setupName = "${{ steps.meta.outputs.setup }}"
+          $checksumName = "${{ steps.meta.outputs.checksum }}"
+          $staging = Join-Path (Get-Location) "dist/kestrel-browser-v$ver"
+          if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$staging/ui" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$staging/assets" | Out-Null
+          $releaseDir = "browser/target/x86_64-pc-windows-msvc/release"
+          Copy-Item "$releaseDir/kestrel-browser.exe" "$staging/" -Force
+          $dlls = Get-ChildItem -Path $releaseDir -Filter "*.dll" -ErrorAction SilentlyContinue
+          if ($dlls) {
+            $dlls | Copy-Item -Destination "$staging/" -Force
+          }
+          $cefRoot = $env:CEF_PATH
+          if (Test-Path "$cefRoot/Release") {
+            Get-ChildItem -Path "$cefRoot/Release" -Exclude "*.lib","*.exp","*.pdb" | Copy-Item -Destination "$staging/" -Recurse -Force
+          } else {
+            Get-ChildItem -Path $cefRoot -Exclude "include","libcef_dll","libcef_dll_wrapper","*.lib","*.exp","*.pdb","cmake","CMakeLists.txt" | Copy-Item -Destination "$staging/" -Recurse -Force
+          }
+          if (Test-Path "$cefRoot/Resources") {
+            Copy-Item -Path "$cefRoot/Resources/*" -Destination "$staging/" -Recurse -Force
+          }
+          if (-not (Test-Path "$staging/libcef.dll")) {
+            Write-Error "Bundled Chromium runtime (libcef.dll) missing from staging directory!"
+            exit 1
+          }
+          Copy-Item -Path "browser/ui/*" -Destination "$staging/ui" -Recurse -Force
+          Copy-Item -Path "browser/assets/kestrel.ico" "$staging/assets/" -Force
+          Copy-Item -Path "browser/assets/kestrel.png" "$staging/assets/" -Force
+          Copy-Item "browser/VERSION" "$staging/" -Force
+          Copy-Item "browser/README.md" "$staging/" -Force
+          Compress-Archive -Path "$staging/*" -DestinationPath "$portableName" -Force
+          $setupAbs = Join-Path (Get-Location) $setupName
+          makensis "/DVERSION=$ver" "/DSTAGING_DIR=$staging" "/DOUTFILE=$setupAbs" "browser/installer/kestrel-setup.nsi"
+          $pHash = (Get-FileHash -Path "$portableName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sHash = (Get-FileHash -Path "$setupName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          @("$pHash  $portableName", "$sHash  $setupName") | Out-File -FilePath "$checksumName" -Encoding utf8
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kestrel-browser-windows-x64-v${{ steps.meta.outputs.version }}
+          path: |
+            ${{ steps.meta.outputs.portable }}
+            ${{ steps.meta.outputs.setup }}
+            ${{ steps.meta.outputs.checksum }}
+
+      - name: Publish GitHub Release automatically on build success
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: Kestrel Browser v${{ steps.meta.outputs.version }}
+          files: |
+            ${{ steps.meta.outputs.portable }}
+            ${{ steps.meta.outputs.setup }}
+            ${{ steps.meta.outputs.checksum }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true

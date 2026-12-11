@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel Browser",
+  "description": "Custom-UI Windows Chromium browser written in Rust with a registry-based module architecture and interactive desktop simulator.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
